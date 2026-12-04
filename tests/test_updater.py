@@ -2,6 +2,7 @@
 """Comprehensive unit tests for gitops-updater."""
 
 import json
+import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +22,7 @@ from updater import (
     is_major_change,
     is_plex_workload,
     parse_semver,
+    replace_image,
 )
 from bot import TelegramBot
 
@@ -183,6 +185,56 @@ class TestEngineApplyUpdates(unittest.TestCase):
         self.assertEqual(len(result.updated_workloads), 1)
         self.assertIn("mediaslave", result.updated_workloads[0])
         self.assertEqual(len(result.deferred_workloads), 0)
+
+
+class TestManifestPullPolicy(unittest.TestCase):
+    def test_replace_image_upgrades_if_not_present_to_always(self):
+        manifest = (
+            "apiVersion: apps/v1\n"
+            "kind: Deployment\n"
+            "spec:\n"
+            "  template:\n"
+            "    spec:\n"
+            "      containers:\n"
+            "        - name: hermes\n"
+            "          image: nousresearch/hermes-agent:latest\n"
+            "          imagePullPolicy: IfNotPresent\n"
+            "        - name: sidecar\n"
+            "          image: redis:7-alpine\n"
+            "          imagePullPolicy: IfNotPresent\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "deployment.yaml"
+            path.write_text(manifest)
+            img = ImageRef(path, 8, "hermes", "nousresearch/hermes-agent:latest", "nousresearch/hermes-agent", "latest", "hermes")
+            upd = Update(img, RegistryImage("nousresearch/hermes-agent", "latest", "sha:1", "v0.23.6"), "v0.23.3", "v0.23.6")
+            replace_image(upd)
+            updated = path.read_text()
+            self.assertIn("        - name: hermes\n          image: nousresearch/hermes-agent:latest\n          imagePullPolicy: Always\n", updated)
+            # Sibling container must remain untouched
+            self.assertIn("        - name: sidecar\n          image: redis:7-alpine\n          imagePullPolicy: IfNotPresent\n", updated)
+
+    def test_replace_image_inserts_always_for_mutable_major_tag_when_missing(self):
+        manifest = (
+            "apiVersion: apps/v1\n"
+            "kind: Deployment\n"
+            "spec:\n"
+            "  template:\n"
+            "    spec:\n"
+            "      containers:\n"
+            "        - name: whisparr\n"
+            "          image: ghcr.io/hotio/whisparr:v3\n"
+            "          ports:\n"
+            "            - containerPort: 6969\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "deployment.yaml"
+            path.write_text(manifest)
+            img = ImageRef(path, 8, "whisparr", "ghcr.io/hotio/whisparr:v3", "ghcr.io/hotio/whisparr", "v3", "whisparr")
+            upd = Update(img, RegistryImage("ghcr.io/hotio/whisparr", "v3", "sha:2", "3.0.1"), "3.0.0", "3.0.1")
+            replace_image(upd)
+            updated = path.read_text()
+            self.assertIn("          image: ghcr.io/hotio/whisparr:v3\n          imagePullPolicy: Always\n", updated)
 
 
 class TestBotProcessScan(unittest.TestCase):

@@ -401,11 +401,58 @@ def find_images(root: Path, apps_dir_name: str = "apps") -> list[ImageRef]:
     return images
 
 
+PULL_POLICY_LINE = re.compile(r"^(?P<indent>\s*)imagePullPolicy:\s*(?P<policy>[^\s#]+)(?P<suffix>[ \t]*(?:#.*)?)$")
+
+
+def is_mutable_tag(tag: str) -> bool:
+    return tag == "latest" or bool(re.fullmatch(r"v\d+", tag))
+
+
 def manifest_reference(update: Update) -> str:
     tag = latest_reference(update.image.tag)
-    if tag == "latest" or re.fullmatch(r"v\d+", tag):
+    if is_mutable_tag(tag):
         return f"{update.image.repository}:{tag}"
     return update.image.current
+
+
+def ensure_pull_policy_always(lines: list[str], image_index: int, tag: str) -> None:
+    """Ensure mutable-tag containers use imagePullPolicy: Always so rollout annotations pull fresh digests."""
+    if not is_mutable_tag(tag):
+        return
+    image_line = lines[image_index]
+    image_indent = len(image_line) - len(image_line.lstrip())
+
+    block_start = 0
+    for i in range(image_index - 1, -1, -1):
+        stripped = lines[i].strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(lines[i]) - len(lines[i].lstrip())
+        if indent < image_indent:
+            block_start = i if lines[i].lstrip().startswith("- ") else i + 1
+            break
+
+    block_end = len(lines)
+    for i in range(image_index + 1, len(lines)):
+        stripped = lines[i].strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(lines[i]) - len(lines[i].lstrip())
+        if indent < image_indent:
+            block_end = i
+            break
+
+    for i in range(block_start, block_end):
+        raw = lines[i].rstrip("\r\n")
+        eol = lines[i][len(raw):] or "\n"
+        match = PULL_POLICY_LINE.match(raw)
+        if match and len(match.group("indent")) == image_indent:
+            if match.group("policy") != "Always":
+                lines[i] = f"{match.group('indent')}imagePullPolicy: Always{match.group('suffix')}{eol}"
+            return
+
+    if tag != "latest":
+        lines.insert(image_index + 1, f"{' ' * image_indent}imagePullPolicy: Always\n")
 
 
 def replace_image(update: Update) -> None:
@@ -414,6 +461,7 @@ def replace_image(update: Update) -> None:
     index = update.image.line_number - 1
     line = lines[index]
     lines[index] = line.replace(update.image.current, manifest_reference(update), 1)
+    ensure_pull_policy_always(lines, index, latest_reference(update.image.tag))
     path.write_text("".join(lines))
 
 
@@ -709,11 +757,14 @@ class GitOpsEngine:
         workloads_updated: list[str] = []
 
         for update in applicable_updates:
-            replace_image(update)
-            changed_files.add(update.image.file)
             entry = f"{update.image.display_name} ({update.running_version} -> {update.latest_version})"
             if entry not in workloads_updated:
                 workloads_updated.append(entry)
+
+        # Edit bottom-up per file so any inserted lines do not shift earlier line numbers
+        for update in sorted(applicable_updates, key=lambda u: (str(u.image.file), -u.image.line_number)):
+            replace_image(update)
+            changed_files.add(update.image.file)
 
         marker = now.isoformat(timespec="seconds")
         for path in changed_files:
